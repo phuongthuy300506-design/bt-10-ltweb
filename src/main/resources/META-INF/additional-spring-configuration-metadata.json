@@ -1,9 +1,14 @@
 {
   "properties": [
     {
+      "name": "security.jwt.algorithm",
+      "type": "java.lang.String",
+      "description": "JWT signing algorithm used by Nimbus JOSE+JWT (RS256 or HS256)."
+    },
+    {
       "name": "security.jwt.secret-key",
       "type": "java.lang.String",
-      "description": "Base64-encoded HMAC secret key for signing JWT tokens with Nimbus JOSE+JWT."
+      "description": "Base64-encoded HMAC secret key used when security.jwt.algorithm=HS256."
     },
     {
       "name": "security.jwt.expiration-time",
@@ -19,6 +24,11 @@
       "name": "security.jwt.issuer",
       "type": "java.lang.String",
       "description": "JWT issuer claim (iss)."
+    },
+    {
+      "name": "security.jwt.audience",
+      "type": "java.lang.String",
+      "description": "JWT audience claim (aud)."
     }
   ]
 }

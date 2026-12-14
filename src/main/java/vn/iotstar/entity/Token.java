@@ -22,11 +22,20 @@ public class Token {
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Integer id;
 
-    @Column(unique = true, nullable = false, length = 512)
+    @Column(nullable = false, length = 2048)
     private String token;
+
+    @Column(name = "token_hash", unique = true, nullable = false, length = 64)
+    private String tokenHash;
 
     @Column(unique = true, nullable = false, length = 100)
     private String jti;
+
+    @Column(name = "key_id", length = 50)
+    private String keyId;
+
+    @Column(name = "token_family", length = 64)
+    private String tokenFamily;
 
     @Builder.Default
     @Enumerated(EnumType.STRING)
@@ -38,6 +47,15 @@ public class Token {
 
     @Column(nullable = false)
     private boolean expired;
+
+    @Column(name = "revoked_reason", length = 100)
+    private String revokedReason;
+
+    @Column(name = "ip_address", length = 64)
+    private String ipAddress;
+
+    @Column(name = "user_agent", length = 255)
+    private String userAgent;
 
     @CreationTimestamp
     @Column(name = "created_at", updatable = false)

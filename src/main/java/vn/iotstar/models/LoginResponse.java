@@ -16,6 +16,9 @@ public class LoginResponse {
     private long refreshExpiresIn;
     @Builder.Default
     private String tokenType = "Bearer";
+    private String algorithm;
+    private String keyId;
+    private String jti;
 
     public String getToken() {
         return token;

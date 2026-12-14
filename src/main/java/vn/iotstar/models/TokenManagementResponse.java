@@ -23,9 +23,13 @@ public class TokenManagementResponse {
     public static class AccessTokenSummary {
         private Integer id;
         private String jti;
+        private String keyId;
+        private String tokenFamily;
         private String tokenPreview;
         private boolean revoked;
         private boolean expired;
+        private String revokedReason;
+        private String ipAddress;
         private Instant createdAt;
         private Instant expiresAt;
         private Instant revokedAt;
@@ -37,9 +41,12 @@ public class TokenManagementResponse {
     @Data
     public static class RefreshTokenSummary {
         private Integer id;
+        private String tokenFamily;
         private String tokenPreview;
         private boolean revoked;
         private boolean expired;
+        private String revokedReason;
+        private String ipAddress;
         private Instant createdAt;
         private Instant expiryDate;
         private Instant revokedAt;

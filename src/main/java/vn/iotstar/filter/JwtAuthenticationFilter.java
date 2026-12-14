@@ -25,6 +25,7 @@ import java.util.Set;
 public class JwtAuthenticationFilter extends OncePerRequestFilter {
 
     private static final Set<String> PUBLIC_AUTH_PATHS = Set.of(
+            "/.well-known/jwks.json",
             "/auth/signup",
             "/auth/login",
             "/auth/refresh-token",

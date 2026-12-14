@@ -51,7 +51,24 @@ class AuthAndTokenManagementIntegrationTest {
     }
 
     @Test
-    void fullNimbusJwtLifecycleWithRefreshAndRevokeInDatabase() throws Exception {
+    void jwksEndpointExposesOnlyPublicRsaKeys() throws Exception {
+        MvcResult result = mockMvc.perform(get("/.well-known/jwks.json"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.keys").isArray())
+                .andExpect(jsonPath("$.keys[0].kty").value("RSA"))
+                .andExpect(jsonPath("$.keys[0].alg").value("RS256"))
+                .andExpect(jsonPath("$.keys[0].use").value("sig"))
+                .andExpect(jsonPath("$.keys[0].kid").isNotEmpty())
+                .andReturn();
+
+        JsonNode firstKey = objectMapper.readTree(result.getResponse().getContentAsString()).get("keys").get(0);
+        assertThat(firstKey.has("d")).isFalse();
+        assertThat(firstKey.has("p")).isFalse();
+        assertThat(firstKey.has("q")).isFalse();
+    }
+
+    @Test
+    void fullNimbusRs256LifecycleWithRefreshRotationKeyRotationAndRevoke() throws Exception {
         // 1. Signup
         RegisterUserModel signup = new RegisterUserModel(
                 "trungnh@hcmute.edu.vn",
@@ -64,13 +81,13 @@ class AuthAndTokenManagementIntegrationTest {
                         .content(objectMapper.writeValueAsString(signup)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.email").value("trungnh@hcmute.edu.vn"))
-                .andExpect(jsonPath("$.fullName").value("Nguyen Huu Trung"));
+                .andExpect(jsonPath("$.role").value("USER"));
 
         // 2. Unauthenticated access to /users/me is forbidden
         mockMvc.perform(get("/users/me"))
                 .andExpect(status().isForbidden());
 
-        // 3. Login -> issues Nimbus JWT access token + DB refresh token
+        // 3. Login -> issues Nimbus RS256 JWT + DB refresh token
         LoginUserModel login = new LoginUserModel("trungnh@hcmute.edu.vn", "123456");
         MvcResult loginResult = mockMvc.perform(post("/auth/login")
                         .contentType(MediaType.APPLICATION_JSON)
@@ -78,17 +95,29 @@ class AuthAndTokenManagementIntegrationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.token").isNotEmpty())
                 .andExpect(jsonPath("$.refreshToken").isNotEmpty())
-                .andExpect(jsonPath("$.tokenType").value("Bearer"))
+                .andExpect(jsonPath("$.algorithm").value("RS256"))
+                .andExpect(jsonPath("$.keyId").isNotEmpty())
+                .andExpect(jsonPath("$.jti").isNotEmpty())
                 .andReturn();
 
         JsonNode loginJson = objectMapper.readTree(loginResult.getResponse().getContentAsString());
         String accessToken1 = loginJson.get("token").asText();
         String refreshToken1 = loginJson.get("refreshToken").asText();
+        String jti1 = loginJson.get("jti").asText();
+        String initialKeyId = loginJson.get("keyId").asText();
 
-        assertThat(tokenRepository.findByToken(accessToken1)).isPresent();
+        assertThat(tokenRepository.findByJti(jti1)).isPresent();
         assertThat(refreshTokenRepository.findByToken(refreshToken1)).isPresent();
 
-        // 4. Access protected endpoints with Nimbus Bearer token
+        // 4. Inspect JWT + access /users/me + /auth/tokens
+        mockMvc.perform(get("/auth/inspect")
+                        .header("Authorization", "Bearer " + accessToken1))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.header.alg").value("RS256"))
+                .andExpect(jsonPath("$.header.kid").value(initialKeyId))
+                .andExpect(jsonPath("$.payload.jti").value(jti1))
+                .andExpect(jsonPath("$.activeInDatabase").value(true));
+
         mockMvc.perform(get("/users/me")
                         .header("Authorization", "Bearer " + accessToken1))
                 .andExpect(status().isOk())
@@ -100,23 +129,31 @@ class AuthAndTokenManagementIntegrationTest {
                 .andExpect(jsonPath("$.accessTokens.length()").value(1))
                 .andExpect(jsonPath("$.refreshTokens.length()").value(1));
 
-        // 5. Refresh token -> rotates refresh token and revokes old access token
+        // 5. Rotate RSA JWK signing key, then refresh token -> new JWT signed with new kid
+        MvcResult rotateRes = mockMvc.perform(post("/auth/keys/rotate")
+                        .header("Authorization", "Bearer " + accessToken1))
+                .andExpect(status().isOk())
+                .andReturn();
+        String newKeyId = objectMapper.readTree(rotateRes.getResponse().getContentAsString())
+                .get("newKeyId").asText();
+        assertThat(newKeyId).isNotEqualTo(initialKeyId);
+
         MvcResult refreshResult = mockMvc.perform(post("/auth/refresh-token")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(new RefreshTokenRequest(refreshToken1))))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.token").isNotEmpty())
-                .andExpect(jsonPath("$.refreshToken").isNotEmpty())
+                .andExpect(jsonPath("$.keyId").value(newKeyId))
                 .andReturn();
 
         JsonNode refreshJson = objectMapper.readTree(refreshResult.getResponse().getContentAsString());
         String accessToken2 = refreshJson.get("token").asText();
         String refreshToken2 = refreshJson.get("refreshToken").asText();
+        String jti2 = refreshJson.get("jti").asText();
 
-        assertThat(accessToken2).isNotEqualTo(accessToken1);
-        assertThat(refreshToken2).isNotEqualTo(refreshToken1);
-        assertThat(tokenRepository.findByToken(accessToken1).orElseThrow().isRevoked()).isTrue();
+        assertThat(tokenRepository.findByJti(jti1).orElseThrow().isRevoked()).isTrue();
+        assertThat(tokenRepository.findByJti(jti1).orElseThrow().getRevokedReason()).isEqualTo("REFRESH_ROTATION");
         assertThat(refreshTokenRepository.findByToken(refreshToken1).orElseThrow().isRevoked()).isTrue();
+        assertThat(refreshTokenRepository.findByToken(refreshToken1).orElseThrow().getRevokedReason()).isEqualTo("ROTATED");
 
         // Old access token is rejected immediately
         mockMvc.perform(get("/users/me")
@@ -126,25 +163,32 @@ class AuthAndTokenManagementIntegrationTest {
         // New access token works
         mockMvc.perform(get("/users/me")
                         .header("Authorization", "Bearer " + accessToken2))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.email").value("trungnh@hcmute.edu.vn"));
-
-        // 6. Logout / revoke revokes current access token and refresh token in DB
-        mockMvc.perform(post("/auth/logout")
-                        .header("Authorization", "Bearer " + accessToken2)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(
-                                new RevokeTokenRequest(null, refreshToken2, false))))
                 .andExpect(status().isOk());
 
-        assertThat(tokenRepository.findByToken(accessToken2).orElseThrow().isRevoked()).isTrue();
-        assertThat(refreshTokenRepository.findByToken(refreshToken2).orElseThrow().isRevoked()).isTrue();
+        // 6. Revoke specific access token by JTI
+        RevokeTokenRequest revokeByJti = new RevokeTokenRequest();
+        revokeByJti.setJti(jti2);
+        mockMvc.perform(post("/auth/revoke")
+                        .header("Authorization", "Bearer " + accessToken2)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(revokeByJti)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.revokedCount").value(1));
 
         mockMvc.perform(get("/users/me")
                         .header("Authorization", "Bearer " + accessToken2))
                 .andExpect(status().isUnauthorized());
 
-        // 7. Reusing a revoked refresh token fails with 403
+        // 7. Logout revokes refresh token in DB
+        mockMvc.perform(post("/auth/logout")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(
+                                new RevokeTokenRequest(null, refreshToken2, false))))
+                .andExpect(status().isOk());
+
+        assertThat(refreshTokenRepository.findByToken(refreshToken2).orElseThrow().isRevoked()).isTrue();
+        assertThat(refreshTokenRepository.findByToken(refreshToken2).orElseThrow().getRevokedReason()).isEqualTo("USER_LOGOUT");
+
         mockMvc.perform(post("/auth/refresh-token")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(new RefreshTokenRequest(refreshToken2))))
@@ -166,7 +210,6 @@ class AuthAndTokenManagementIntegrationTest {
 
         LoginUserModel login = new LoginUserModel("student2@hcmute.edu.vn", "123456");
 
-        // Session A
         JsonNode sessionA = objectMapper.readTree(mockMvc.perform(post("/auth/login")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(login)))
@@ -175,7 +218,6 @@ class AuthAndTokenManagementIntegrationTest {
 
         String refreshA = sessionA.get("refreshToken").asText();
 
-        // Rotate Session A -> Session A2
         JsonNode sessionA2 = objectMapper.readTree(mockMvc.perform(post("/auth/refresh-token")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(new RefreshTokenRequest(refreshA))))
@@ -185,7 +227,7 @@ class AuthAndTokenManagementIntegrationTest {
         String accessA2 = sessionA2.get("token").asText();
         String refreshA2 = sessionA2.get("refreshToken").asText();
 
-        // Attempt to reuse already-rotated refreshA -> must fail and revoke Session A2 too
+        // Reusing already-rotated refreshA must revoke the whole session family
         mockMvc.perform(post("/auth/refresh-token")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(new RefreshTokenRequest(refreshA))))
@@ -196,6 +238,7 @@ class AuthAndTokenManagementIntegrationTest {
                 .andExpect(status().isUnauthorized());
 
         assertThat(refreshTokenRepository.findByToken(refreshA2).orElseThrow().isRevoked()).isTrue();
+        assertThat(refreshTokenRepository.findByToken(refreshA2).orElseThrow().getRevokedReason()).isEqualTo("REUSE_DETECTED");
 
         // Login again and test /users/ + /auth/revoke with revokeAll=true
         JsonNode sessionB = objectMapper.readTree(mockMvc.perform(post("/auth/login")

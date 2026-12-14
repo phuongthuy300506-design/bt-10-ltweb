@@ -39,6 +39,7 @@ public class SecurityConfiguration {
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers(
                                 "/",
+                                "/.well-known/jwks.json",
                                 "/auth/signup",
                                 "/auth/login",
                                 "/auth/refresh-token",

@@ -4,6 +4,7 @@ import org.springframework.security.authentication.AuthenticationManager;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
+import vn.iotstar.entity.Role;
 import vn.iotstar.entity.User;
 import vn.iotstar.models.LoginUserModel;
 import vn.iotstar.models.RegisterUserModel;
@@ -40,6 +41,7 @@ public class AuthenticationService {
                 ? DEFAULT_AVATAR_PATH
                 : input.getImages().trim();
         user.setImages(images);
+        user.setRole(input.getRole() != null ? input.getRole() : Role.USER);
         user.setPassword(passwordEncoder.encode(input.getPassword()));
 
         return userRepository.save(user);

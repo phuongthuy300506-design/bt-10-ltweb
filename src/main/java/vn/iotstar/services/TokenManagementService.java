@@ -9,14 +9,20 @@ import vn.iotstar.entity.TokenType;
 import vn.iotstar.entity.User;
 import vn.iotstar.exceptions.TokenRefreshException;
 import vn.iotstar.models.LoginResponse;
+import vn.iotstar.models.RevokeTokenRequest;
 import vn.iotstar.models.TokenManagementResponse;
 import vn.iotstar.repository.RefreshTokenRepository;
 import vn.iotstar.repository.TokenRepository;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.time.Instant;
 import java.util.Base64;
+import java.util.HexFormat;
 import java.util.List;
+import java.util.UUID;
 
 @Service
 public class TokenManagementService {
@@ -40,30 +46,17 @@ public class TokenManagementService {
         this.jwtService = jwtService;
     }
 
-    /**
-     * Generates and persists a new Nimbus JWT access token and a database refresh token.
-     */
     @Transactional
-    public LoginResponse issueSessionTokens(User user) {
-        String accessToken = jwtService.generateToken(user);
-        saveAccessToken(user, accessToken);
-
-        RefreshToken refreshToken = createRefreshToken(user);
-
-        return LoginResponse.builder()
-                .token(accessToken)
-                .refreshToken(refreshToken.getToken())
-                .expiresIn(jwtService.getExpirationTime())
-                .refreshExpiresIn(refreshExpirationMs)
-                .tokenType("Bearer")
-                .build();
+    public LoginResponse issueSessionTokens(User user, String ipAddress, String userAgent) {
+        String tokenFamily = UUID.randomUUID().toString();
+        return createTokenPair(user, tokenFamily, ipAddress, userAgent);
     }
 
     /**
-     * Validates and rotates the refresh token, revoking prior active access tokens for the user.
+     * Validates and rotates the refresh token. Detects reuse of revoked tokens and revokes the session family.
      */
     @Transactional(noRollbackFor = TokenRefreshException.class)
-    public LoginResponse refreshAccessToken(String requestRefreshToken) {
+    public LoginResponse refreshAccessToken(String requestRefreshToken, String ipAddress, String userAgent) {
         RefreshToken existingRefreshToken = refreshTokenRepository.findByToken(requestRefreshToken)
                 .orElseThrow(() -> new TokenRefreshException("Refresh token does not exist"));
 
@@ -71,93 +64,102 @@ public class TokenManagementService {
         Instant now = Instant.now();
 
         if (existingRefreshToken.isRevoked()) {
-            // Reuse of an already-rotated or revoked refresh token revokes all active tokens for safety
-            revokeAllUserTokens(user, now);
-            throw new TokenRefreshException("Refresh token was already revoked. All active sessions have been revoked");
+            revokeTokenFamily(existingRefreshToken.getTokenFamily(), now, "REUSE_DETECTED");
+            throw new TokenRefreshException("Refresh token was already revoked. Session family has been revoked");
         }
 
         if (existingRefreshToken.isExpired()) {
-            revokeRefreshTokenEntity(existingRefreshToken, now, null);
+            revokeRefreshTokenEntity(existingRefreshToken, now, null, "EXPIRED");
             throw new TokenRefreshException("Refresh token has expired. Please login again");
         }
 
-        revokeAllAccessTokens(user.getId(), now);
+        revokeActiveAccessTokensInFamily(existingRefreshToken.getTokenFamily(), now, "REFRESH_ROTATION");
 
-        String newAccessToken = jwtService.generateToken(user);
-        saveAccessToken(user, newAccessToken);
+        LoginResponse response = createTokenPair(user, existingRefreshToken.getTokenFamily(), ipAddress, userAgent);
+        revokeRefreshTokenEntity(existingRefreshToken, now, response.getRefreshToken(), "ROTATED");
 
-        RefreshToken newRefreshToken = createRefreshToken(user);
-        revokeRefreshTokenEntity(existingRefreshToken, now, newRefreshToken.getToken());
-
-        return LoginResponse.builder()
-                .token(newAccessToken)
-                .refreshToken(newRefreshToken.getToken())
-                .expiresIn(jwtService.getExpirationTime())
-                .refreshExpiresIn(refreshExpirationMs)
-                .tokenType("Bearer")
-                .build();
+        return response;
     }
 
     @Transactional(readOnly = true)
     public boolean isAccessTokenActive(String jwtToken) {
-        return tokenRepository.findByToken(jwtToken)
-                .map(token -> !token.isExpired() && !token.isRevoked())
+        return tokenRepository.findByTokenHash(sha256Hex(jwtToken))
+                .map(token -> !token.isExpired()
+                        && !token.isRevoked()
+                        && token.getExpiresAt().isAfter(Instant.now()))
                 .orElse(false);
     }
 
-    /**
-     * Revokes the current access token and either the provided refresh token or all active refresh tokens of the user.
-     */
     @Transactional
     public void logout(String accessToken, String refreshTokenValue) {
         Instant now = Instant.now();
-        User tokenOwner = null;
+        Token storedToken = null;
 
         if (accessToken != null && !accessToken.isBlank()) {
-            Token storedToken = tokenRepository.findByToken(accessToken).orElse(null);
-            if (storedToken != null) {
-                tokenOwner = storedToken.getUser();
-                revokeAccessTokenEntity(storedToken, now);
+            storedToken = tokenRepository.findByTokenHash(sha256Hex(accessToken)).orElse(null);
+            if (storedToken != null && !storedToken.isRevoked()) {
+                revokeAccessTokenEntity(storedToken, now, "USER_LOGOUT");
             }
         }
 
         if (refreshTokenValue != null && !refreshTokenValue.isBlank()) {
             refreshTokenRepository.findByToken(refreshTokenValue)
-                    .ifPresent(rt -> revokeRefreshTokenEntity(rt, now, null));
-        } else if (tokenOwner != null) {
-            revokeAllRefreshTokens(tokenOwner.getId(), now);
+                    .ifPresent(rt -> revokeRefreshTokenEntity(rt, now, null, "USER_LOGOUT"));
+        } else if (storedToken != null && storedToken.getTokenFamily() != null) {
+            revokeActiveRefreshTokensInFamily(storedToken.getTokenFamily(), now, "USER_LOGOUT");
         }
     }
 
-    /**
-     * Revokes a specific access token, refresh token, or all tokens belonging to the authenticated user.
-     */
     @Transactional
-    public int revokeTokens(String accessToken, String refreshTokenValue, boolean revokeAll, User currentUser) {
+    public int revokeTokens(RevokeTokenRequest request, String bearerToken, User currentUser) {
         Instant now = Instant.now();
-        int revokedCount = 0;
-
-        if (revokeAll && currentUser != null) {
-            return revokeAllUserTokens(currentUser, now);
+        if (request != null && request.isRevokeAll() && currentUser != null) {
+            return revokeAllUserTokens(currentUser, now, "USER_REVOKED_ALL");
         }
 
-        if (accessToken != null && !accessToken.isBlank()) {
-            Token storedToken = tokenRepository.findByToken(accessToken).orElse(null);
-            if (storedToken != null && !storedToken.isRevoked()) {
-                if (currentUser == null || storedToken.getUser().getId().equals(currentUser.getId())) {
-                    revokeAccessTokenEntity(storedToken, now);
-                    revokedCount++;
-                }
+        int revokedCount = 0;
+
+        if (request != null && request.getTokenId() != null) {
+            Token byId = tokenRepository.findById(request.getTokenId()).orElse(null);
+            if (canRevokeAccessToken(byId, currentUser)) {
+                revokeAccessTokenEntity(byId, now, "USER_REVOKED");
+                revokedCount++;
             }
         }
 
-        if (refreshTokenValue != null && !refreshTokenValue.isBlank()) {
-            RefreshToken storedRefresh = refreshTokenRepository.findByToken(refreshTokenValue).orElse(null);
-            if (storedRefresh != null && !storedRefresh.isRevoked()) {
-                if (currentUser == null || storedRefresh.getUser().getId().equals(currentUser.getId())) {
-                    revokeRefreshTokenEntity(storedRefresh, now, null);
-                    revokedCount++;
-                }
+        if (request != null && request.getRefreshTokenId() != null) {
+            RefreshToken rtById = refreshTokenRepository.findById(request.getRefreshTokenId()).orElse(null);
+            if (canRevokeRefreshToken(rtById, currentUser)) {
+                revokeRefreshTokenEntity(rtById, now, null, "USER_REVOKED");
+                revokedCount++;
+            }
+        }
+
+        if (request != null && request.getJti() != null && !request.getJti().isBlank()) {
+            Token byJti = tokenRepository.findByJti(request.getJti()).orElse(null);
+            if (canRevokeAccessToken(byJti, currentUser)) {
+                revokeAccessTokenEntity(byJti, now, "USER_REVOKED");
+                revokedCount++;
+            }
+        }
+
+        String accessToken = (request != null && request.getToken() != null && !request.getToken().isBlank())
+                ? request.getToken()
+                : (revokedCount == 0 ? bearerToken : null);
+        if (accessToken != null && !accessToken.isBlank()) {
+            Token byToken = tokenRepository.findByTokenHash(sha256Hex(accessToken)).orElse(null);
+            if (canRevokeAccessToken(byToken, currentUser)) {
+                revokeAccessTokenEntity(byToken, now, "USER_REVOKED");
+                revokedCount++;
+            }
+        }
+
+        String refreshToken = request != null ? request.getRefreshToken() : null;
+        if (refreshToken != null && !refreshToken.isBlank()) {
+            RefreshToken byRefresh = refreshTokenRepository.findByToken(refreshToken).orElse(null);
+            if (canRevokeRefreshToken(byRefresh, currentUser)) {
+                revokeRefreshTokenEntity(byRefresh, now, null, "USER_REVOKED");
+                revokedCount++;
             }
         }
 
@@ -166,15 +168,21 @@ public class TokenManagementService {
 
     @Transactional(readOnly = true)
     public TokenManagementResponse getUserTokenSummary(User user) {
+        Instant now = Instant.now();
+
         List<TokenManagementResponse.AccessTokenSummary> accessTokens = tokenRepository
                 .findAllByUserIdOrderByCreatedAtDesc(user.getId())
                 .stream()
                 .map(t -> TokenManagementResponse.AccessTokenSummary.builder()
                         .id(t.getId())
                         .jti(t.getJti())
+                        .keyId(t.getKeyId())
+                        .tokenFamily(t.getTokenFamily())
                         .tokenPreview(maskToken(t.getToken()))
                         .revoked(t.isRevoked())
-                        .expired(t.isExpired() || t.getExpiresAt().isBefore(Instant.now()))
+                        .expired(t.isExpired() || t.getExpiresAt().isBefore(now))
+                        .revokedReason(t.getRevokedReason())
+                        .ipAddress(t.getIpAddress())
                         .createdAt(t.getCreatedAt())
                         .expiresAt(t.getExpiresAt())
                         .revokedAt(t.getRevokedAt())
@@ -186,9 +194,12 @@ public class TokenManagementService {
                 .stream()
                 .map(r -> TokenManagementResponse.RefreshTokenSummary.builder()
                         .id(r.getId())
+                        .tokenFamily(r.getTokenFamily())
                         .tokenPreview(maskToken(r.getToken()))
                         .revoked(r.isRevoked())
                         .expired(r.isExpired())
+                        .revokedReason(r.getRevokedReason())
+                        .ipAddress(r.getIpAddress())
                         .createdAt(r.getCreatedAt())
                         .expiryDate(r.getExpiryDate())
                         .revokedAt(r.getRevokedAt())
@@ -202,62 +213,107 @@ public class TokenManagementService {
                 .build();
     }
 
-    private void saveAccessToken(User user, String jwtToken) {
-        Token token = Token.builder()
+    private LoginResponse createTokenPair(User user, String tokenFamily, String ipAddress, String userAgent) {
+        String accessToken = jwtService.generateToken(user);
+        String jti = jwtService.extractJti(accessToken);
+        String keyId = jwtService.extractKeyId(accessToken);
+        Instant expiresAt = jwtService.extractExpiration(accessToken).toInstant();
+
+        Token tokenEntity = Token.builder()
                 .user(user)
-                .token(jwtToken)
-                .jti(jwtService.extractJti(jwtToken))
+                .token(accessToken)
+                .tokenHash(sha256Hex(accessToken))
+                .jti(jti)
+                .keyId(keyId)
+                .tokenFamily(tokenFamily)
                 .tokenType(TokenType.BEARER)
                 .revoked(false)
                 .expired(false)
-                .expiresAt(jwtService.extractExpiration(jwtToken).toInstant())
+                .ipAddress(truncate(ipAddress, 64))
+                .userAgent(truncate(userAgent, 255))
+                .expiresAt(expiresAt)
                 .build();
-        tokenRepository.save(token);
-    }
+        tokenRepository.save(tokenEntity);
 
-    private RefreshToken createRefreshToken(User user) {
         RefreshToken refreshToken = RefreshToken.builder()
                 .user(user)
                 .token(generateOpaqueToken())
+                .tokenFamily(tokenFamily)
                 .revoked(false)
+                .ipAddress(truncate(ipAddress, 64))
+                .userAgent(truncate(userAgent, 255))
                 .expiryDate(Instant.now().plusMillis(refreshExpirationMs))
                 .build();
-        return refreshTokenRepository.save(refreshToken);
+        refreshTokenRepository.save(refreshToken);
+
+        return LoginResponse.builder()
+                .token(accessToken)
+                .refreshToken(refreshToken.getToken())
+                .expiresIn(jwtService.getExpirationTime())
+                .refreshExpiresIn(refreshExpirationMs)
+                .tokenType("Bearer")
+                .algorithm(jwtService.getAlgorithm())
+                .keyId(keyId)
+                .jti(jti)
+                .build();
     }
 
-    private int revokeAllUserTokens(User user, Instant now) {
-        return revokeAllAccessTokens(user.getId(), now) + revokeAllRefreshTokens(user.getId(), now);
+    private void revokeTokenFamily(String tokenFamily, Instant now, String reason) {
+        revokeActiveAccessTokensInFamily(tokenFamily, now, reason);
+        revokeActiveRefreshTokensInFamily(tokenFamily, now, reason);
     }
 
-    private int revokeAllAccessTokens(Integer userId, Instant now) {
-        List<Token> validTokens = tokenRepository.findAllValidTokenByUser(userId);
-        if (validTokens.isEmpty()) {
-            return 0;
+    private int revokeAllUserTokens(User user, Instant now, String reason) {
+        List<Token> activeTokens = tokenRepository.findAllValidTokenByUser(user.getId());
+        activeTokens.forEach(t -> revokeAccessTokenEntity(t, now, reason));
+        tokenRepository.saveAll(activeTokens);
+
+        List<RefreshToken> activeRefresh = refreshTokenRepository.findAllActiveByUserId(user.getId());
+        activeRefresh.forEach(r -> revokeRefreshTokenEntity(r, now, null, reason));
+        refreshTokenRepository.saveAll(activeRefresh);
+
+        return activeTokens.size() + activeRefresh.size();
+    }
+
+    private void revokeActiveAccessTokensInFamily(String tokenFamily, Instant now, String reason) {
+        List<Token> familyTokens = tokenRepository.findAllValidTokenByFamily(tokenFamily);
+        if (!familyTokens.isEmpty()) {
+            familyTokens.forEach(t -> revokeAccessTokenEntity(t, now, reason));
+            tokenRepository.saveAll(familyTokens);
         }
-        validTokens.forEach(token -> revokeAccessTokenEntity(token, now));
-        tokenRepository.saveAll(validTokens);
-        return validTokens.size();
     }
 
-    private int revokeAllRefreshTokens(Integer userId, Instant now) {
-        List<RefreshToken> activeRefreshTokens = refreshTokenRepository.findAllActiveByUserId(userId);
-        if (activeRefreshTokens.isEmpty()) {
-            return 0;
+    private void revokeActiveRefreshTokensInFamily(String tokenFamily, Instant now, String reason) {
+        List<RefreshToken> familyRefresh = refreshTokenRepository.findAllActiveByTokenFamily(tokenFamily);
+        if (!familyRefresh.isEmpty()) {
+            familyRefresh.forEach(r -> revokeRefreshTokenEntity(r, now, null, reason));
+            refreshTokenRepository.saveAll(familyRefresh);
         }
-        activeRefreshTokens.forEach(rt -> revokeRefreshTokenEntity(rt, now, null));
-        refreshTokenRepository.saveAll(activeRefreshTokens);
-        return activeRefreshTokens.size();
     }
 
-    private void revokeAccessTokenEntity(Token token, Instant now) {
+    private boolean canRevokeAccessToken(Token token, User currentUser) {
+        return token != null
+                && !token.isRevoked()
+                && (currentUser == null || token.getUser().getId().equals(currentUser.getId()));
+    }
+
+    private boolean canRevokeRefreshToken(RefreshToken token, User currentUser) {
+        return token != null
+                && !token.isRevoked()
+                && (currentUser == null || token.getUser().getId().equals(currentUser.getId()));
+    }
+
+    private void revokeAccessTokenEntity(Token token, Instant now, String reason) {
         token.setRevoked(true);
         token.setExpired(true);
         token.setRevokedAt(now);
+        token.setRevokedReason(reason);
     }
 
-    private void revokeRefreshTokenEntity(RefreshToken refreshToken, Instant now, String replacedBy) {
+    private void revokeRefreshTokenEntity(RefreshToken refreshToken, Instant now, String replacedBy, String reason) {
         refreshToken.setRevoked(true);
         refreshToken.setRevokedAt(now);
+        refreshToken.setRevokedReason(reason);
         if (replacedBy != null) {
             refreshToken.setReplacedByToken(replacedBy);
         }
@@ -269,13 +325,30 @@ public class TokenManagementService {
         return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
     }
 
+    private String sha256Hex(String rawToken) {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            byte[] hash = digest.digest(rawToken.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(hash);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 algorithm unavailable", e);
+        }
+    }
+
     private String maskToken(String value) {
         if (value == null || value.isBlank()) {
             return null;
         }
-        if (value.length() <= 16) {
+        if (value.length() <= 18) {
             return value;
         }
         return value.substring(0, 10) + "..." + value.substring(value.length() - 6);
+    }
+
+    private String truncate(String value, int maxLen) {
+        if (value == null) {
+            return null;
+        }
+        return value.length() <= maxLen ? value : value.substring(0, maxLen);
     }
 }

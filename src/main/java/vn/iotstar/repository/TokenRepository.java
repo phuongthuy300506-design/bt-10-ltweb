@@ -17,9 +17,15 @@ public interface TokenRepository extends JpaRepository<Token, Integer> {
             """)
     List<Token> findAllValidTokenByUser(Integer userId);
 
+    @Query("""
+            SELECT t FROM Token t
+            WHERE t.tokenFamily = :tokenFamily AND t.expired = false AND t.revoked = false
+            """)
+    List<Token> findAllValidTokenByFamily(String tokenFamily);
+
     List<Token> findAllByUserIdOrderByCreatedAtDesc(Integer userId);
 
-    Optional<Token> findByToken(String token);
+    Optional<Token> findByTokenHash(String tokenHash);
 
     Optional<Token> findByJti(String jti);
 }

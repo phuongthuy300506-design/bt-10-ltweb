@@ -19,5 +19,11 @@ public interface RefreshTokenRepository extends JpaRepository<RefreshToken, Inte
             """)
     List<RefreshToken> findAllActiveByUserId(Integer userId);
 
+    @Query("""
+            SELECT r FROM RefreshToken r
+            WHERE r.tokenFamily = :tokenFamily AND r.revoked = false
+            """)
+    List<RefreshToken> findAllActiveByTokenFamily(String tokenFamily);
+
     List<RefreshToken> findAllByUserIdOrderByCreatedAtDesc(Integer userId);
 }

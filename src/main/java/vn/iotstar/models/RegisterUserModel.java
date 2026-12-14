@@ -6,6 +6,7 @@ import jakarta.validation.constraints.Size;
 import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.NoArgsConstructor;
+import vn.iotstar.entity.Role;
 
 @AllArgsConstructor
 @NoArgsConstructor
@@ -24,4 +25,13 @@ public class RegisterUserModel {
     private String fullName;
 
     private String images;
+
+    private Role role;
+
+    public RegisterUserModel(String email, String password, String fullName, String images) {
+        this.email = email;
+        this.password = password;
+        this.fullName = fullName;
+        this.images = images;
+    }
 }

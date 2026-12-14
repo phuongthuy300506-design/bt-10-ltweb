@@ -5,14 +5,28 @@ import com.nimbusds.jose.JOSEObjectType;
 import com.nimbusds.jose.JWSAlgorithm;
 import com.nimbusds.jose.JWSHeader;
 import com.nimbusds.jose.JWSSigner;
-import com.nimbusds.jose.JWSVerifier;
 import com.nimbusds.jose.crypto.MACSigner;
-import com.nimbusds.jose.crypto.MACVerifier;
+import com.nimbusds.jose.crypto.RSASSASigner;
+import com.nimbusds.jose.jwk.JWKSet;
+import com.nimbusds.jose.jwk.OctetSequenceKey;
+import com.nimbusds.jose.jwk.RSAKey;
+import com.nimbusds.jose.jwk.source.ImmutableJWKSet;
+import com.nimbusds.jose.jwk.source.JWKSource;
+import com.nimbusds.jose.proc.BadJOSEException;
+import com.nimbusds.jose.proc.JWSKeySelector;
+import com.nimbusds.jose.proc.JWSVerificationKeySelector;
+import com.nimbusds.jose.proc.SecurityContext;
 import com.nimbusds.jwt.JWTClaimsSet;
 import com.nimbusds.jwt.SignedJWT;
+import com.nimbusds.jwt.proc.BadJWTException;
+import com.nimbusds.jwt.proc.ConfigurableJWTProcessor;
+import com.nimbusds.jwt.proc.DefaultJWTClaimsVerifier;
+import com.nimbusds.jwt.proc.DefaultJWTProcessor;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.security.core.GrantedAuthority;
 import org.springframework.security.core.userdetails.UserDetails;
 import org.springframework.stereotype.Service;
+import vn.iotstar.entity.User;
 import vn.iotstar.exceptions.InvalidJwtTokenException;
 import vn.iotstar.exceptions.JwtTokenExpiredException;
 
@@ -21,12 +35,16 @@ import java.text.ParseException;
 import java.util.Base64;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.Function;
 
 @Service
 public class JwtService {
+
+    private final JwkService jwkService;
 
     @Value("${security.jwt.secret-key}")
     private String secretKey;
@@ -36,6 +54,16 @@ public class JwtService {
 
     @Value("${security.jwt.issuer:vn.iotstar.jwt}")
     private String issuer;
+
+    @Value("${security.jwt.audience:jwt-springboot3-client}")
+    private String audience;
+
+    @Value("${security.jwt.algorithm:RS256}")
+    private String algorithm;
+
+    public JwtService(JwkService jwkService) {
+        this.jwkService = jwkService;
+    }
 
     public String extractUsername(String token) {
         return extractClaim(token, JWTClaimsSet::getSubject);
@@ -47,6 +75,18 @@ public class JwtService {
 
     public Date extractExpiration(String token) {
         return extractClaim(token, JWTClaimsSet::getExpirationTime);
+    }
+
+    public String extractKeyId(String token) {
+        try {
+            return SignedJWT.parse(token).getHeader().getKeyID();
+        } catch (ParseException e) {
+            throw new InvalidJwtTokenException("Malformed JWT token", e);
+        }
+    }
+
+    public String getAlgorithm() {
+        return isHmacMode() ? JWSAlgorithm.HS256.getName() : JWSAlgorithm.RS256.getName();
     }
 
     public <T> T extractClaim(String token, Function<JWTClaimsSet, T> claimsResolver) {
@@ -74,24 +114,47 @@ public class JwtService {
         Date now = new Date();
         Date expiryDate = new Date(now.getTime() + expiration);
 
-        JWSHeader header = new JWSHeader.Builder(JWSAlgorithm.HS256)
-                .type(JOSEObjectType.JWT)
-                .build();
-
         JWTClaimsSet.Builder claimsBuilder = new JWTClaimsSet.Builder()
                 .subject(userDetails.getUsername())
                 .issuer(issuer)
+                .audience(audience)
                 .issueTime(now)
+                .notBeforeTime(now)
                 .expirationTime(expiryDate)
                 .jwtID(UUID.randomUUID().toString());
+
+        if (userDetails instanceof User user) {
+            claimsBuilder.claim("name", user.getFullName());
+            claimsBuilder.claim("role", user.getRole().name());
+        }
+        List<String> authorities = userDetails.getAuthorities().stream()
+                .map(GrantedAuthority::getAuthority)
+                .toList();
+        claimsBuilder.claim("authorities", authorities);
 
         if (extraClaims != null) {
             extraClaims.forEach(claimsBuilder::claim);
         }
 
-        SignedJWT signedJWT = new SignedJWT(header, claimsBuilder.build());
         try {
-            JWSSigner signer = new MACSigner(getSignInKeyBytes());
+            JWSHeader header;
+            JWSSigner signer;
+
+            if (isHmacMode()) {
+                header = new JWSHeader.Builder(JWSAlgorithm.HS256)
+                        .type(JOSEObjectType.JWT)
+                        .build();
+                signer = new MACSigner(getSignInKeyBytes());
+            } else {
+                RSAKey signingKey = jwkService.getCurrentSigningKey();
+                header = new JWSHeader.Builder(JWSAlgorithm.RS256)
+                        .type(JOSEObjectType.JWT)
+                        .keyID(signingKey.getKeyID())
+                        .build();
+                signer = new RSASSASigner(signingKey);
+            }
+
+            SignedJWT signedJWT = new SignedJWT(header, claimsBuilder.build());
             signedJWT.sign(signer);
             return signedJWT.serialize();
         } catch (JOSEException e) {
@@ -114,28 +177,54 @@ public class JwtService {
     private JWTClaimsSet extractAllClaims(String token) {
         try {
             SignedJWT signedJWT = SignedJWT.parse(token);
+            JWSAlgorithm expectedAlg = isHmacMode() ? JWSAlgorithm.HS256 : JWSAlgorithm.RS256;
 
-            if (!JWSAlgorithm.HS256.equals(signedJWT.getHeader().getAlgorithm())) {
-                throw new InvalidJwtTokenException("Unsupported JWT signing algorithm");
+            if (!expectedAlg.equals(signedJWT.getHeader().getAlgorithm())) {
+                throw new InvalidJwtTokenException("Unsupported or mismatched JWT algorithm");
             }
 
-            JWSVerifier verifier = new MACVerifier(getSignInKeyBytes());
-            if (!signedJWT.verify(verifier)) {
-                throw new InvalidJwtTokenException("The JWT signature is invalid");
-            }
-
-            JWTClaimsSet claims = signedJWT.getJWTClaimsSet();
-            Date expiration = claims.getExpirationTime();
-            if (expiration == null || expiration.before(new Date())) {
-                throw new JwtTokenExpiredException("The JWT token has expired");
-            }
-
-            return claims;
+            ConfigurableJWTProcessor<SecurityContext> jwtProcessor = buildJwtProcessor(expectedAlg);
+            return jwtProcessor.process(signedJWT, null);
         } catch (ParseException e) {
             throw new InvalidJwtTokenException("Malformed JWT token", e);
+        } catch (BadJWTException e) {
+            if (e.getMessage() != null && e.getMessage().toLowerCase().contains("expired")) {
+                throw new JwtTokenExpiredException("The JWT token has expired");
+            }
+            throw new InvalidJwtTokenException("Invalid JWT claims: " + e.getMessage(), e);
+        } catch (BadJOSEException e) {
+            throw new InvalidJwtTokenException("The JWT signature or key is invalid", e);
         } catch (JOSEException e) {
-            throw new InvalidJwtTokenException("Failed to verify JWT signature", e);
+            throw new InvalidJwtTokenException("Failed to verify JWT token", e);
         }
+    }
+
+    private ConfigurableJWTProcessor<SecurityContext> buildJwtProcessor(JWSAlgorithm expectedAlg) {
+        ConfigurableJWTProcessor<SecurityContext> jwtProcessor = new DefaultJWTProcessor<>();
+
+        JWKSource<SecurityContext> keySource = isHmacMode()
+                ? new ImmutableJWKSet<>(new JWKSet(
+                new OctetSequenceKey.Builder(getSignInKeyBytes())
+                        .algorithm(JWSAlgorithm.HS256)
+                        .build()))
+                : jwkService.getPublicJwkSource();
+
+        JWSKeySelector<SecurityContext> keySelector = new JWSVerificationKeySelector<>(expectedAlg, keySource);
+        jwtProcessor.setJWSKeySelector(keySelector);
+
+        DefaultJWTClaimsVerifier<SecurityContext> claimsVerifier = new DefaultJWTClaimsVerifier<>(
+                audience,
+                new JWTClaimsSet.Builder().issuer(issuer).build(),
+                Set.of("sub", "iss", "aud", "exp", "iat", "jti")
+        );
+        claimsVerifier.setMaxClockSkew(5);
+        jwtProcessor.setJWTClaimsSetVerifier(claimsVerifier);
+
+        return jwtProcessor;
+    }
+
+    private boolean isHmacMode() {
+        return "HS256".equalsIgnoreCase(algorithm);
     }
 
     private byte[] getSignInKeyBytes() {

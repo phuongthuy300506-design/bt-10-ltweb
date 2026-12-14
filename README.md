@@ -1,24 +1,36 @@
-# JWT Spring Boot 3 - Nimbus JOSE+JWT & Database Token Management
+# JWT Spring Boot 3 — Nimbus JOSE + JWT & Database Token Management
 
-Bài tập thực hành Lập trình Web (`WEPR330479`) - Spring Boot 3 & Spring Security 6:
-1. Triển khai ví dụ JWT từ bài giảng (`04_JWT.pdf`).
-2. Thay thế thư viện `jjwt` bằng **Nimbus JOSE + JWT** (`com.nimbusds:nimbus-jose-jwt`).
-3. Bổ sung quản lý token trong database (`tokens` và `refresh_tokens`): cấp phát, làm mới (`refresh-token` với cơ chế rotation & phát hiện tái sử dụng), thu hồi (`revoke` / `logout`), và kiểm tra trạng thái thu hồi trong `JwtAuthenticationFilter`.
+Bài tập 10 (`WEPR330479`) — Xây dựng ứng dụng xác thực và phân quyền bằng **Spring Boot 3 + Spring Security 6**, chuyển đổi từ `jjwt` sang **Nimbus JOSE + JWT**, và bổ sung đầy đủ **quản lý token trong cơ sở dữ liệu (Refresh Token, Token Rotation, Reuse Detection, Revoke Token)**.
 
-## Công nghệ sử dụng
-- Java 21, Spring Boot 3.3.5
-- Spring Security 6 (Stateless JWT Filter)
-- Spring Data JPA + MySQL (`jwt_springboot3`)
-- Nimbus JOSE + JWT (`9.47`) — `SignedJWT`, `JWSHeader` (`HS256`), `JWTClaimsSet` (`sub`, `iss`, `iat`, `exp`, `jti`), `MACSigner`, `MACVerifier`
-- Thymeleaf + Bootstrap 5 + jQuery AJAX
+## 1. Nội dung đáp ứng theo yêu cầu bài tập
 
-## Cấu hình Database & Chạy ứng dụng
+1. **Làm bài tập ví dụ trong bài giảng `04_JWT.pdf`:**
+   - Package `vn.iotstar` với đầy đủ các tầng `entity`, `repository`, `models`, `services`, `configs`, `filter`, `controllers`, `exceptions`, giao diện Thymeleaf (`login.html`, `profile.html`) và jQuery AJAX (`mainjs.js`).
+   - Các endpoint gốc: `POST /auth/signup`, `POST /auth/login`, `GET /users/me`, `GET /users/`, `GET /login`, `GET /user/profile`.
+   - Xử lý ngoại lệ chuẩn `ProblemDetail` qua `GlobalExceptionHandler`.
+
+2. **Sử dụng thư viện Nimbus JOSE + JWT thay thế `jjwt`:**
+   - Gỡ bỏ hoàn toàn `io.jsonwebtoken:*`, sử dụng `com.nimbusds:nimbus-jose-jwt` (`9.47`).
+   - Ký JWT bất đối xứng **RS256** với cặp khóa RSA-2048 (`RSAKey` / `JWK`) và `kid` (`key-1`, `key-2`, ...) qua `JwkService` & `RSASSASigner` (cấu hình được `RS256` hoặc `HS256` trong `application.properties`).
+   - Xác thực JWT bằng `ConfigurableJWTProcessor` / `DefaultJWTProcessor`, `JWSVerificationKeySelector` và `DefaultJWTClaimsVerifier` (kiểm tra `alg`, chữ ký, `iss`, `aud`, `exp`, `nbf`, `iat`, `jti`, `sub`, chặn `alg=none`).
+   - Công khai endpoint JWKS chuẩn RFC 7517 tại `GET /.well-known/jwks.json` (`JwksController`) và hỗ trợ xoay khóa `POST /auth/keys/rotate`.
+
+3. **Quản lý token trong Database (`tokens` & `refresh_tokens`):**
+   - Bảng `tokens`: lưu `token`, `token_hash` (SHA-256 unique index), `jti`, `key_id`, `token_family`, `revoked`, `expired`, `revoked_reason`, `ip_address`, `user_agent`, `created_at`, `expires_at`, `revoked_at`.
+   - Bảng `refresh_tokens`: lưu `token`, `token_family`, `revoked`, `revoked_reason`, `replaced_by_token`, `ip_address`, `user_agent`, `created_at`, `expiry_date`, `revoked_at`.
+   - `JwtAuthenticationFilter` kiểm tra **cả chữ ký/claims bằng Nimbus lẫn trạng thái chưa bị revoke trong DB** trên từng request.
+   - `POST /auth/refresh-token`: thực hiện **Refresh Token Rotation** (thu hồi access token cũ, cấp cặp access + refresh token mới trong cùng `token_family`). Nếu phát hiện refresh token đã bị thu hồi được sử dụng lại (**Reuse Detection**), hệ thống lập tức thu hồi toàn bộ token đang hoạt động trong `token_family` đó (`REUSE_DETECTED`) và commit dù ném `TokenRefreshException`.
+   - `POST /auth/logout` & `POST /auth/revoke`: hỗ trợ thu hồi theo `tokenId`, `refreshTokenId`, `jti`, chuỗi `token`/`refreshToken`, hoặc `revokeAll: true`.
+   - `GET /auth/tokens` & `GET /auth/inspect`: xem toàn bộ trạng thái token trong DB và giải mã header/claims của JWT đang dùng.
+
+## 2. Cấu hình & Chạy ứng dụng
+
 Cấu hình mặc định trong `src/main/resources/application.properties`:
-- Port: `8005`
-- MySQL URL: `jdbc:mysql://localhost:3306/jwt_springboot3?createDatabaseIfNotExist=true&serverTimezone=UTC&allowPublicKeyRetrieval=true&useSSL=false`
-- Username / Password: `DB_USERNAME` (mặc định `root`), `DB_PASSWORD` (mặc định `1234567@a$`)
+- Cổng: `8005`
+- MySQL: `jdbc:mysql://localhost:3306/jwt_springboot3?createDatabaseIfNotExist=true&serverTimezone=UTC&allowPublicKeyRetrieval=true&useSSL=false`
+- Biến môi trường tùy chọn: `DB_USERNAME` (mặc định `root`), `DB_PASSWORD` (mặc định `1234567@a$`)
 
-Chạy test tự động (sử dụng H2 in-memory):
+Chạy kiểm thử tự động (H2 in-memory chế độ MySQL):
 ```bash
 mvn test
 ```
@@ -27,13 +39,4 @@ Chạy ứng dụng:
 ```bash
 mvn spring-boot:run
 ```
-
-## Danh sách API & Giao diện
-- `GET /login`, `GET /user/profile`: Giao diện AJAX đăng ký, đăng nhập, xem profile, refresh token, revoke/logout và xem bảng token trong database.
-- `POST /auth/signup`: Đăng ký tài khoản mới.
-- `POST /auth/login`: Đăng nhập, sinh Access Token (Nimbus JWT) và Refresh Token (lưu DB).
-- `POST /auth/refresh-token`: Đổi Refresh Token hợp lệ lấy cặp Access Token + Refresh Token mới (Refresh Token cũ bị thu hồi và đánh dấu `replacedByToken`).
-- `POST /auth/logout`: Thu hồi Access Token hiện tại và Refresh Token tương ứng trong DB.
-- `POST /auth/revoke`: Thu hồi Access Token / Refresh Token chỉ định hoặc toàn bộ token của user (`revokeAll: true`).
-- `GET /auth/tokens`: Xem danh sách Access Token & Refresh Token của user hiện tại trong DB.
-- `GET /users/me`, `GET /users/`: Endpoint bảo vệ bởi Nimbus JWT + kiểm tra trạng thái token chưa bị revoke trong DB.
+Sau đó truy cập `http://localhost:8005/login` hoặc `http://localhost:8005/.well-known/jwks.json`.
