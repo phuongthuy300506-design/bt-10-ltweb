@@ -28,7 +28,7 @@ Bài tập 10 (`WEPR330479`) — Xây dựng ứng dụng xác thực và phân 
 Cấu hình mặc định trong `src/main/resources/application.properties`:
 - Cổng: `8005`
 - MySQL: `jdbc:mysql://localhost:3306/jwt_springboot3?createDatabaseIfNotExist=true&serverTimezone=UTC&allowPublicKeyRetrieval=true&useSSL=false`
-- Biến môi trường tùy chọn: `DB_USERNAME` (mặc định `root`), `DB_PASSWORD` (mặc định `1234567@a$`)
+- Bảo mật mật khẩu DB cục bộ: copy `src/main/resources/application-local.properties.example` thành `src/main/resources/application-local.properties` (đã nằm trong `.gitignore`) và điền `spring.datasource.username` / `spring.datasource.password` của máy bạn, hoặc truyền biến môi trường `DB_USERNAME` / `DB_PASSWORD`.
 
 Chạy kiểm thử tự động (H2 in-memory chế độ MySQL):
 ```bash
