@@ -94,6 +94,10 @@ public class JwtService {
         return claimsResolver.apply(claims);
     }
 
+    public JWTClaimsSet verifyAndExtractAllClaims(String token) {
+        return extractAllClaims(token);
+    }
+
     public String generateToken(UserDetails userDetails) {
         return generateToken(new HashMap<>(), userDetails);
     }

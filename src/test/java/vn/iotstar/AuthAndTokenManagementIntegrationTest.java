@@ -274,6 +274,21 @@ class AuthAndTokenManagementIntegrationTest {
     }
 
     @Test
+    void badCredentialsAndMalformedJsonReturnCleanProblemDetails() throws Exception {
+        mockMvc.perform(post("/auth/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{invalid json"))
+                .andExpect(status().isBadRequest());
+
+        LoginUserModel badLogin = new LoginUserModel("nobody@hcmute.edu.vn", "wrongpass");
+        mockMvc.perform(post("/auth/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(badLogin)))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.description").value("The username or password is incorrect"));
+    }
+
+    @Test
     void thymeleafPagesRenderSuccessfully() throws Exception {
         mockMvc.perform(get("/login"))
                 .andExpect(status().isOk());
